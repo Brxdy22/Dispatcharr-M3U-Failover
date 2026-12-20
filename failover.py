@@ -98,8 +98,9 @@ applies it at once (used by the Failover Manager plugin's Mirror URLs section). 
 from loopback; base URLs only (scheme://host[:port]), no logins, paths or queries. Notes
 on URLs that stay are kept; comments and commented-out URLs are left alone.
 
-Uptime: uptime.log (next to upstreams.conf) gets "ts account status ms" per account every
-5 min (bare player_api GET, no credentials; status 0 = no connection). Down windows:
+Uptime: uptime.log (next to upstreams.conf) gets "ts account status ms host" per mirror every
+5 min (bare player_api GET, no credentials; status 0 = no connection; 5xx = down). Summary:
+uptime.status.json and /__status "uptime". Hosts failing DEAD_AFTER (5) times in a row are parked. Down windows:
   awk '$4!=200 && $4!=401 && $4!=403' uptime.log   (5xx/0 lines; read consecutive times)
 5xx pauses are flat SOFT_PAUSE_SECONDS (30); 403/429 and unreachable keep the doubling breaker.
 
@@ -107,6 +108,7 @@ Status: GET http://127.0.0.1:<port>/__status  (JSON, no credentials), including
 the streams playing right now and which URL/IP each one uses. Readable table:
     docker exec m3u-failover python /app/failover.py --status
 """
+import concurrent.futures
 import http.client
 import http.server
 import json
@@ -167,6 +169,13 @@ SOFT_PAUSE = float(os.environ.get("SOFT_PAUSE_SECONDS", "30"))  # pause for 5xx/
 UPTIME_LOG = os.environ.get("UPTIME_LOG", os.path.join(os.path.dirname(CONFIG) if "CONFIG" in globals() else "/config", "uptime.log"))
 UPTIME_EVERY = float(os.environ.get("UPTIME_SECONDS", "300"))
 UPTIME_MAX_BYTES = 1_000_000
+VERSION = "1.5"
+UPTIME_STATUS = os.environ.get("UPTIME_STATUS", os.path.join(os.path.dirname(UPTIME_LOG), "uptime.status.json"))
+DEAD_AFTER = int(os.environ.get("DEAD_AFTER", "5"))  # consecutive DNS/connect/5xx failures before a host is parked
+PARK_PROBE_EVERY = float(os.environ.get("PARK_PROBE_SECONDS", "600"))  # a parked host is probed this often
+DNS_TIMEOUT = float(os.environ.get("DNS_TIMEOUT", "2"))
+DNS_TTL = float(os.environ.get("DNS_TTL", "300"))
+BAN_HOOK_GAP = float(os.environ.get("BAN_HOOK_GAP_SECONDS", "60"))  # at most one AutoSwitch call per account per gap
 FEED_403_SECONDS = float(os.environ.get("FEED_403_SECONDS", "300"))
 FEED_403_LIMIT = int(os.environ.get("FEED_403_LIMIT", "3"))
 FOLLOW_REDIRECTS = os.environ.get("FOLLOW_REDIRECTS", "1") not in ("0", "false", "no")
@@ -237,17 +246,110 @@ def host_of(url):
     return u.netloc or url
 
 
-def resolve(url):
-    """IPs for a URL's host, IPv4 first."""
-    u = urlsplit(url)
-    try:
-        infos = socket.getaddrinfo(u.hostname, u.port or (443 if u.scheme == "https" else 80),
-                                   type=socket.SOCK_STREAM)
-    except OSError:
-        return [None]  # connect will raise the DNS error and be logged
+_DNS_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="dns")
+_DNS_CACHE = {}  # (host, port) -> (time, [ips])
+_DNS_LOCK = threading.Lock()
+
+
+def _lookup(host, port):
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     v4 = [i[4][0] for i in infos if i[0] == socket.AF_INET]
     v6 = [i[4][0] for i in infos if i[0] == socket.AF_INET6]
-    return list(dict.fromkeys(v4 + v6)) or [None]
+    return list(dict.fromkeys(v4 + v6))
+
+
+def resolve(url):
+    """IPs for a URL's host, IPv4 first. Cached DNS_TTL s; a slow or failed lookup (DNS_TIMEOUT)
+    falls back to the stale answer, else [None] and connect raises the error."""
+    u = urlsplit(url)
+    key = (u.hostname, u.port or (443 if u.scheme == "https" else 80))
+    now = time.time()
+    with _DNS_LOCK:
+        hit = _DNS_CACHE.get(key)
+    if hit and now - hit[0] < DNS_TTL:
+        return list(hit[1])
+    try:
+        ips = _DNS_POOL.submit(_lookup, *key).result(timeout=DNS_TIMEOUT)
+        if ips:
+            with _DNS_LOCK:
+                _DNS_CACHE[key] = (now, ips)
+            return list(ips)
+    except Exception:  # OSError, timeout
+        pass
+    if hit:
+        return list(hit[1])  # stale beats nothing
+    return [None]
+
+
+class HostHealth:
+    """Consecutive failures per mirror URL; a host that keeps failing is parked (skipped in rotation)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.fails = {}   # url -> consecutive failures
+        self.parked = {}  # url -> time parked
+        self.last_ok = {}
+
+    def fail(self, url, why=""):
+        with self.lock:
+            n = self.fails[url] = self.fails.get(url, 0) + 1
+            newly = n >= DEAD_AFTER and url not in self.parked
+            if newly:
+                self.parked[url] = time.time()
+        if newly:
+            log.error("host parked after %d failures: %s (%s); probed every %ds until it answers",
+                      n, host_of(url), why, int(PARK_PROBE_EVERY))
+
+    def ok(self, url):
+        with self.lock:
+            self.fails.pop(url, None)
+            self.last_ok[url] = time.time()
+            was = self.parked.pop(url, None)
+        if was:
+            log.warning("host unparked: %s answers again", host_of(url))
+
+    def is_parked(self, url):
+        with self.lock:
+            return url in self.parked
+
+    def count(self, url):
+        with self.lock:
+            return self.fails.get(url, 0)
+
+
+HOSTS = HostHealth()
+UPTIME_STATE = {}  # account -> summary for uptime.status.json and /__status
+_BAN_LAST = {}
+
+
+def ban_hook(account, reason):
+    """Cloudflare 403 that pauses the account: tell Gluetun AutoSwitch (same /vod-blocked contract:
+    blocks this exit and moves). Background thread, once per BAN_HOOK_GAP. A move clears the pause."""
+    if not EXIT_HOOK_URL:
+        return
+    now = time.time()
+    with _DNS_LOCK:
+        if now - _BAN_LAST.get(account.name, 0) < BAN_HOOK_GAP:
+            return
+        _BAN_LAST[account.name] = now
+
+    def run():
+        body = json.dumps({"port": account.port, "account": account.name,
+                           "title": f"cloudflare 403 {reason}"[:80], "budget": 10}).encode()
+        req = urllib.request.Request(EXIT_HOOK_URL, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=12) as r:
+                ans = json.loads(r.read())
+        except Exception as e:
+            log.warning("[%s] AutoSwitch ban notice failed (%s)", account.name, type(e).__name__)
+            return
+        log.warning("[%s] AutoSwitch ban notice: moved=%s %s", account.name, ans.get("moved"), ans.get("detail", ""))
+        if ans.get("moved"):
+            with account.lock:
+                account.paused_until, account.backoff = 0.0, 0.0
+            account.forget_missing()
+
+    threading.Thread(target=run, daemon=True, name="ban-hook").start()
 
 
 class Account:
@@ -387,6 +489,8 @@ class Account:
             if preferred and preferred[0] in urls:
                 urls.remove(preferred[0])
                 urls.insert(0, preferred[0])
+            live = [u for u in urls if not HOSTS.is_parked(u)]
+            urls = live or urls  # every host parked: try them all anyway
             healthy = [u for u in urls if self.bad_until.get(u, 0) <= now]
             cooling = sorted((u for u in urls if self.bad_until.get(u, 0) > now),
                              key=lambda u: self.bad_until[u])
@@ -471,6 +575,9 @@ class Account:
                 "urls": list(self.urls),
                 "active_streams": active_for(self.name),
                 "last_sort": self.last_sort,
+                "version": VERSION,
+                "parked": [host_of(u) for u in self.urls if HOSTS.is_parked(u)],
+                "uptime": UPTIME_STATE.get(self.name),
                 "login_known": self.creds is not None,
                 "known_good_titles": len(self.canaries),
                 "failures": [{
@@ -792,12 +899,17 @@ def make_handler(account):
                             conn_errors.append(f"{label((base, ip))}: {type(e).__name__}: {e}")
                     if resp is None:
                         reason = "; ".join(conn_errors)
+                        HOSTS.fail(base, "connect")
                         account.mark_bad(base, reason)
                         errors.extend(conn_errors)
                         log.warning("[%s] %s failed for %s %s", account.name, reason, self.command,
                                     redact(self.path))
                         continue
                     target = (base, ip)
+                    if resp.status >= 500:
+                        HOSTS.fail(base, f"HTTP {resp.status}")
+                    else:
+                        HOSTS.ok(base)
 
                     via = label(target)
                     if FOLLOW_REDIRECTS and resp.status in REDIRECT_STATUSES and self.command in ("GET", "HEAD") \
@@ -839,6 +951,8 @@ def make_handler(account):
                         one_feed = (resp.status == 403 and stream_req and stream_req[0] == "live"
                                     and len(errors) == len(forbidden_hosts) - 1)
                         if not one_feed or account.refuse_feed(self.path, stream_req[1], resp.reason):
+                            if resp.status == 403 and ip and _kind([ip]) == "Cloudflare":
+                                ban_hook(account, host_of(base))
                             account.trip(f"HTTP {resp.status} from {label(target)}"
                                          + (f" after {len(errors)} other failure(s)" if errors else ""),
                                          soft=500 <= resp.status <= 599)
@@ -1204,7 +1318,7 @@ def _bench_once(url, creds):
         return {"ok": False, "err": f"{type(e).__name__}: {str(e)[:70]}", "total": time.perf_counter() - t0}
 
 
-SORT_UA = os.environ.get("SORT_USER_AGENT", "m3u-failover")
+SORT_UA = os.environ.get("SORT_USER_AGENT", "TiviMate/5.1.6 (Android 12)")
 
 
 def _rank(urls, results):
@@ -1446,7 +1560,7 @@ def sort_scheduler():
 
 
 def uptime_probe(url):
-    """Bare GET of player_api.php (no credentials). Returns (http status or 0, ms)."""
+    """Bare GET of player_api.php (no credentials). Returns (http status or 0, ms). 5xx counts as down."""
     u = urlsplit(url)
     t0 = time.perf_counter()
     try:
@@ -1461,24 +1575,81 @@ def uptime_probe(url):
         return 0, int((time.perf_counter() - t0) * 1000)
 
 
+def is_down(status):
+    return status == 0 or status >= 500
+
+
+_PROBE_AT = {}  # url -> last probe time (parked hosts wait PARK_PROBE_EVERY)
+_PROBE_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=8, thread_name_prefix="probe")
+_PROVIDER_DOWN = {}
+
+
+def uptime_round():
+    """Probe every mirror of every account; log, count failures, park/unpark, report transitions."""
+    now = time.time()
+    jobs = []
+    for name, acct in list(ACCOUNTS.items()):
+        for url in list(acct.urls):
+            if HOSTS.is_parked(url) and now - _PROBE_AT.get(url, 0) < PARK_PROBE_EVERY:
+                continue
+            _PROBE_AT[url] = now
+            jobs.append((name, url, _PROBE_POOL.submit(uptime_probe, url)))
+    lines, results = [], {}
+    for name, url, fut in jobs:
+        st, ms = fut.result()
+        lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name} {st} {ms} {host_of(url)}\n")
+        if is_down(st):
+            HOSTS.fail(url, f"probe {st or 'no connection'}")
+        else:
+            HOSTS.ok(url)
+        results[(name, url)] = (st, ms)
+    summary = {}
+    for name, acct in list(ACCOUNTS.items()):
+        mirrors = {}
+        for url in list(acct.urls):
+            st, ms = results.get((name, url), (None, None))
+            old = (UPTIME_STATE.get(name) or {}).get("mirrors", {}).get(host_of(url), {})
+            mirrors[host_of(url)] = {
+                "status": old.get("status") if st is None else st,
+                "ms": old.get("ms") if st is None else ms,
+                "checked": old.get("checked") if st is None else int(now),
+                "consecutive_failures": HOSTS.count(url),
+                "parked": HOSTS.is_parked(url),
+            }
+        known = [m["status"] for m in mirrors.values() if m["status"] is not None]
+        down = bool(mirrors) and len(known) == len(mirrors) and all(is_down(x) for x in known)
+        summary[name] = {"provider_down": down, "mirrors": mirrors}
+        was = _PROVIDER_DOWN.get(name, False)
+        if down and not was:
+            log.error("[%s] provider down: all %d mirror(s) failing %s", name, len(mirrors),
+                      ", ".join(f"{h}={m['status']}" for h, m in mirrors.items()))
+        elif was and not down and mirrors:
+            log.error("[%s] provider recovered", name)
+        _PROVIDER_DOWN[name] = down
+    UPTIME_STATE.clear()
+    UPTIME_STATE.update(summary)
+    try:
+        if os.path.getsize(UPTIME_LOG) > UPTIME_MAX_BYTES:
+            os.replace(UPTIME_LOG, UPTIME_LOG + ".1")
+    except OSError:
+        pass
+    if lines:
+        with open(UPTIME_LOG, "a") as f:
+            f.writelines(lines)
+    try:
+        tmp = UPTIME_STATUS + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"version": VERSION, "updated": int(now), "accounts": summary}, f, indent=1)
+        os.replace(tmp, UPTIME_STATUS)
+    except OSError as e:
+        log.warning("uptime status: %s", e)
+
+
 def uptime_logger():
-    """Every UPTIME_EVERY s: one line per account: ts account status ms (status 0 = no connection)."""
+    """Every UPTIME_EVERY s: one line per mirror: ts account status ms host (status 0 = no connection)."""
     while True:
         try:
-            lines = []
-            for name, acct in list(ACCOUNTS.items()):
-                urls = list(acct.urls)
-                if not urls:
-                    continue
-                st, ms = uptime_probe(urls[0])
-                lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name} {st} {ms}\n")
-            try:
-                if os.path.getsize(UPTIME_LOG) > UPTIME_MAX_BYTES:
-                    os.replace(UPTIME_LOG, UPTIME_LOG + ".1")
-            except OSError:
-                pass
-            with open(UPTIME_LOG, "a") as f:
-                f.writelines(lines)
+            uptime_round()
         except Exception as e:
             log.warning("uptime log: %s", e)
         time.sleep(UPTIME_EVERY)

@@ -33,7 +33,7 @@ See [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover
 3. Start the container: `docker compose up -d m3u-failover`.
 4. In Dispatcharr, set each account's Server URL to `http://127.0.0.1:<port>`, using the port from `upstreams.conf`.
 
-The examples use `brxdy22/m3u-failover:latest`. To update, pull the image and start the container again: `docker compose pull m3u-failover && docker compose up -d m3u-failover`. Each [release](https://github.com/Brxdy22/Dispatcharr-M3U-Failover/releases) also has a version tag, for example `brxdy22/m3u-failover:1.4`, if you prefer to pin one.
+The examples use `brxdy22/m3u-failover:latest`. To update, pull the image and start the container again: `docker compose pull m3u-failover && docker compose up -d m3u-failover`. Each [release](https://github.com/Brxdy22/Dispatcharr-M3U-Failover/releases) also has a version tag, for example `brxdy22/m3u-failover:1.5`, if you prefer to pin one.
 
 To run it without the image, mount `failover.py` into `python:3.12-alpine` at `/app/failover.py` and use `command: ["python", "-u", "/app/failover.py"]`.
 
