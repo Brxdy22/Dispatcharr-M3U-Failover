@@ -98,6 +98,11 @@ applies it at once (used by the Failover Manager plugin's Mirror URLs section). 
 from loopback; base URLs only (scheme://host[:port]), no logins, paths or queries. Notes
 on URLs that stay are kept; comments and commented-out URLs are left alone.
 
+Uptime: uptime.log (next to upstreams.conf) gets "ts account status ms" per account every
+5 min (bare player_api GET, no credentials; status 0 = no connection). Down windows:
+  awk '$4!=200 && $4!=401 && $4!=403' uptime.log   (5xx/0 lines; read consecutive times)
+5xx pauses are flat SOFT_PAUSE_SECONDS (30); 403/429 and unreachable keep the doubling breaker.
+
 Status: GET http://127.0.0.1:<port>/__status  (JSON, no credentials), including
 the streams playing right now and which URL/IP each one uses. Readable table:
     docker exec m3u-failover python /app/failover.py --status
@@ -158,6 +163,10 @@ NEG_CACHE = float(os.environ.get("NEG_CACHE_SECONDS", "30"))
 MAX_403_URLS = int(os.environ.get("MAX_403_URLS", "2"))
 BREAKER = float(os.environ.get("BREAKER_SECONDS", "60"))
 BREAKER_MAX = float(os.environ.get("BREAKER_MAX_SECONDS", "600"))
+SOFT_PAUSE = float(os.environ.get("SOFT_PAUSE_SECONDS", "30"))  # pause for 5xx/520-527 (not ban-like); then one probe
+UPTIME_LOG = os.environ.get("UPTIME_LOG", os.path.join(os.path.dirname(CONFIG) if "CONFIG" in globals() else "/config", "uptime.log"))
+UPTIME_EVERY = float(os.environ.get("UPTIME_SECONDS", "300"))
+UPTIME_MAX_BYTES = 1_000_000
 FEED_403_SECONDS = float(os.environ.get("FEED_403_SECONDS", "300"))
 FEED_403_LIMIT = int(os.environ.get("FEED_403_LIMIT", "3"))
 FOLLOW_REDIRECTS = os.environ.get("FOLLOW_REDIRECTS", "1") not in ("0", "false", "no")
@@ -410,12 +419,18 @@ class Account:
         with self.lock:
             return max(0.0, self.paused_until - time.time())
 
-    def trip(self, reason):
-        """Every option failed: stop contacting the provider for a while."""
+    def trip(self, reason, soft=False):
+        """Every option failed: stop contacting the provider for a while.
+        soft (5xx/520-527): short flat pause, no doubling, so one probe per SOFT_PAUSE gets through."""
         with self.lock:
             now = time.time()
             if now < self.paused_until:
                 return self.paused_until - now  # a concurrent request already tripped it
+            if soft:
+                self.paused_until = now + SOFT_PAUSE
+                self.pause_reason = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {reason} (soft)"
+                log.error("[%s] soft pause %ds: %s", self.name, SOFT_PAUSE, reason)
+                return SOFT_PAUSE
             self.backoff = min(BREAKER_MAX, self.backoff * 2) if self.backoff else BREAKER
             self.paused_until = now + self.backoff
             self.pause_reason = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {reason}"
@@ -825,7 +840,8 @@ def make_handler(account):
                                     and len(errors) == len(forbidden_hosts) - 1)
                         if not one_feed or account.refuse_feed(self.path, stream_req[1], resp.reason):
                             account.trip(f"HTTP {resp.status} from {label(target)}"
-                                         + (f" after {len(errors)} other failure(s)" if errors else ""))
+                                         + (f" after {len(errors)} other failure(s)" if errors else ""),
+                                         soft=500 <= resp.status <= 599)
                     elif (resp.status in API_RETRY_STATUSES and not last and api_retries < API_RETRIES
                           and self.path.startswith("/player_api.php")):
                         conn.close()
@@ -1429,6 +1445,45 @@ def sort_scheduler():
         time.sleep(61)
 
 
+def uptime_probe(url):
+    """Bare GET of player_api.php (no credentials). Returns (http status or 0, ms)."""
+    u = urlsplit(url)
+    t0 = time.perf_counter()
+    try:
+        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+        conn = cls(u.hostname, u.port, timeout=10)
+        conn.request("GET", u.path.rstrip("/") + "/player_api.php", headers={"User-Agent": SORT_UA})
+        resp = conn.getresponse()
+        resp.read(4096)
+        conn.close()
+        return resp.status, int((time.perf_counter() - t0) * 1000)
+    except Exception:
+        return 0, int((time.perf_counter() - t0) * 1000)
+
+
+def uptime_logger():
+    """Every UPTIME_EVERY s: one line per account: ts account status ms (status 0 = no connection)."""
+    while True:
+        try:
+            lines = []
+            for name, acct in list(ACCOUNTS.items()):
+                urls = list(acct.urls)
+                if not urls:
+                    continue
+                st, ms = uptime_probe(urls[0])
+                lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name} {st} {ms}\n")
+            try:
+                if os.path.getsize(UPTIME_LOG) > UPTIME_MAX_BYTES:
+                    os.replace(UPTIME_LOG, UPTIME_LOG + ".1")
+            except OSError:
+                pass
+            with open(UPTIME_LOG, "a") as f:
+                f.writelines(lines)
+        except Exception as e:
+            log.warning("uptime log: %s", e)
+        time.sleep(UPTIME_EVERY)
+
+
 def print_status():
     """Human-readable view of every account's /__status (for docker exec)."""
     import urllib.request
@@ -1484,6 +1539,7 @@ def main():
         threading.Thread(target=srv.serve_forever, daemon=True, name=f"srv-{name}").start()
         log.info("[%s] listening on %s:%d", name, BIND, port)
     threading.Thread(target=sort_scheduler, daemon=True, name="sort-scheduler").start()
+    threading.Thread(target=uptime_logger, daemon=True, name="uptime").start()
     watch_config(accounts)
 
 
