@@ -33,7 +33,7 @@ See [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover
 3. Start the container: `docker compose up -d m3u-failover`.
 4. In Dispatcharr, set each account's Server URL to `http://127.0.0.1:<port>`, using the port from `upstreams.conf`.
 
-The examples use `brxdy22/m3u-failover:latest`. To update, pull the image and start the container again: `docker compose pull m3u-failover && docker compose up -d m3u-failover`. Each [release](https://github.com/Brxdy22/Dispatcharr-M3U-Failover/releases) also has a version tag, for example `brxdy22/m3u-failover:1.5`, if you prefer to pin one.
+The examples use `brxdy22/m3u-failover:latest`. To update, pull the image and start the container again: `docker compose pull m3u-failover && docker compose up -d m3u-failover`. Each [release](https://github.com/Brxdy22/Dispatcharr-M3U-Failover/releases) also has a version tag, for example `brxdy22/m3u-failover:1.5.1`, if you prefer to pin one.
 
 To run it without the image, mount `failover.py` into `python:3.12-alpine` at `/app/failover.py` and use `command: ["python", "-u", "/app/failover.py"]`.
 
@@ -82,7 +82,7 @@ Set these as environment variables. The full list is at the top of `failover.py`
 
 `POST /__urls` with `{"urls": [...]}` on an account's port replaces that account's URLs in `upstreams.conf` and uses them at once. Notes on URLs that stay are kept. It is accepted only from loopback, and only base URLs (`scheme://host[:port]`) without logins. The [Failover Manager](https://github.com/Brxdy22/Dispatcharr-Failover-Manager-Plugin) plugin 1.5 uses it to show and edit the lists from Dispatcharr. `GET /__status` lists the full URLs under `urls`.
 
-`GET /__vod_check` asks the remembered titles for one byte and answers whether the exit is refused. Gluetun AutoSwitch calls it in the background while nobody is watching. Add `?forget=1` to also forget titles that were refused.
+`GET /__vod_check` asks the remembered titles for one byte and answers whether the exit is refused. Gluetun AutoSwitch calls it in the background while nobody is watching. A title answered with 403 on every URL tried counts as refused. Add `?forget=1` to also forget titles found missing (a 403 is never forgotten).
 
 ## Security
 

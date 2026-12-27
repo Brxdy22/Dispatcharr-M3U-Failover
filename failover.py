@@ -91,7 +91,7 @@ titles are kept in CANARY_FILE as type and file name only, never with the login.
 GET /__vod_check asks the remembered titles the same way, on up to RECHECK_URLS + 1 URLs
 each, for Gluetun AutoSwitch's background check. It does nothing while this account is
 streaming (one connection slot) and logs nothing unless the titles are refused.
-?forget=1 also forgets titles found refused, used after the exit has already moved.
+A 403 counts as refused too. ?forget=1 also forgets titles found missing (never ones answered 403), used after the exit has already moved.
 
 POST /__urls with {"urls": [...]} replaces this account's URL list in upstreams.conf and
 applies it at once (used by the Failover Manager plugin's Mirror URLs section). Only accepted
@@ -169,13 +169,15 @@ SOFT_PAUSE = float(os.environ.get("SOFT_PAUSE_SECONDS", "30"))  # pause for 5xx/
 UPTIME_LOG = os.environ.get("UPTIME_LOG", os.path.join(os.path.dirname(CONFIG) if "CONFIG" in globals() else "/config", "uptime.log"))
 UPTIME_EVERY = float(os.environ.get("UPTIME_SECONDS", "300"))
 UPTIME_MAX_BYTES = 1_000_000
-VERSION = "1.5"
+VERSION = "1.5.1"
 UPTIME_STATUS = os.environ.get("UPTIME_STATUS", os.path.join(os.path.dirname(UPTIME_LOG), "uptime.status.json"))
 DEAD_AFTER = int(os.environ.get("DEAD_AFTER", "5"))  # consecutive DNS/connect/5xx failures before a host is parked
 PARK_PROBE_EVERY = float(os.environ.get("PARK_PROBE_SECONDS", "600"))  # a parked host is probed this often
 DNS_TIMEOUT = float(os.environ.get("DNS_TIMEOUT", "2"))
 DNS_TTL = float(os.environ.get("DNS_TTL", "300"))
 BAN_HOOK_GAP = float(os.environ.get("BAN_HOOK_GAP_SECONDS", "60"))  # at most one AutoSwitch call per account per gap
+BAN_HOOK_MIN_GAP = float(os.environ.get("BAN_HOOK_MIN_GAP_SECONDS", "5"))  # the gap once the exit has changed
+BAN_HOOK_RECENT = 30.0  # AutoSwitch won't move again this soon after a move (its RECENT_MOVE_SECONDS)
 FEED_403_SECONDS = float(os.environ.get("FEED_403_SECONDS", "300"))
 FEED_403_LIMIT = int(os.environ.get("FEED_403_LIMIT", "3"))
 FOLLOW_REDIRECTS = os.environ.get("FOLLOW_REDIRECTS", "1") not in ("0", "false", "no")
@@ -320,16 +322,27 @@ class HostHealth:
 HOSTS = HostHealth()
 UPTIME_STATE = {}  # account -> summary for uptime.status.json and /__status
 _BAN_LAST = {}
+_BAN_MOVED = {}  # account -> when its exit last changed
+
+
+def exit_changed(name):
+    """A notice sent for the old exit must not swallow one for the new exit."""
+    with _DNS_LOCK:
+        _BAN_MOVED[name] = time.time()
 
 
 def ban_hook(account, reason):
     """Cloudflare 403 that pauses the account: tell Gluetun AutoSwitch (same /vod-blocked contract:
-    blocks this exit and moves). Background thread, once per BAN_HOOK_GAP. A move clears the pause."""
+    blocks this exit and moves). Background thread, once per BAN_HOOK_GAP, or BAN_HOOK_MIN_GAP after
+    an exit change. A move clears the pause; "moved moments ago" only shortens it, so a new exit that
+    is refused too gets reported again."""
     if not EXIT_HOOK_URL:
         return
     now = time.time()
     with _DNS_LOCK:
-        if now - _BAN_LAST.get(account.name, 0) < BAN_HOOK_GAP:
+        last = _BAN_LAST.get(account.name, 0)
+        moved_since = _BAN_MOVED.get(account.name, -1) >= last
+        if now - last < (BAN_HOOK_MIN_GAP if moved_since else BAN_HOOK_GAP):
             return
         _BAN_LAST[account.name] = now
 
@@ -345,8 +358,12 @@ def ban_hook(account, reason):
             return
         log.warning("[%s] AutoSwitch ban notice: moved=%s %s", account.name, ans.get("moved"), ans.get("detail", ""))
         if ans.get("moved"):
+            recent = ans.get("detail") == "the exit moved moments ago"  # nothing moved for this notice
+            if recent:
+                exit_changed(account.name)
             with account.lock:
-                account.paused_until, account.backoff = 0.0, 0.0
+                account.paused_until = min(account.paused_until, time.time() + BAN_HOOK_RECENT) if recent else 0.0
+                account.backoff = 0.0
             account.forget_missing()
 
     threading.Thread(target=run, daemon=True, name="ban-hook").start()
@@ -724,7 +741,9 @@ def save_canaries(name, canaries):
 
 
 def canary_verdict(status, location=None):
-    """'plays', 'missing' or None for one remembered title's answer."""
+    """'plays', 'missing', 'refused' (403) or None for one remembered title's answer."""
+    if status == 403:
+        return "refused"
     if status in RECHECK_STATUSES:
         return "missing"
     if status in REDIRECT_STATUSES:
@@ -815,6 +834,7 @@ def make_handler(account):
                 except ValueError:
                     hold = 0.0
                 account.hold(hold)
+                exit_changed(account.name)
                 dropped = drop_streams(account.name)
                 if dropped:
                     log.info("[%s] closed %d stream(s) before an exit change", account.name, dropped)
@@ -1051,17 +1071,20 @@ def make_handler(account):
                         else "login not seen since the proxy started"}
             deadline = time.monotonic() + 20
             headers = {"User-Agent": SORT_UA, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
-            refused = []
+            refused, forbidden = [], set()
             for leaf, path in canaries:
                 for target in account.order()[:RECHECK_URLS + 1]:
                     answer = self._ask(path, headers, deadline, target)
-                    if not answer or canary_verdict(answer[0], answer[1]) != "missing":
+                    verdict = canary_verdict(answer[0], answer[1]) if answer else None
+                    if verdict not in ("missing", "refused"):
                         return {"checked": True, "refused": False, "asked": len(refused) + 1}
+                    if verdict == "refused":
+                        forbidden.add(leaf)
                 refused.append(leaf)
             log.warning("[%s] background check: %d title(s) that played before are refused on every URL",
                         account.name, len(refused))
             if forget:
-                account.drop_canaries(refused)
+                account.drop_canaries([f for f in refused if f not in forbidden])  # a 403 is not a gone title
             return {"checked": True, "refused": True, "asked": len(refused)}
 
         def _ask(self, path, headers, deadline, target=None):
