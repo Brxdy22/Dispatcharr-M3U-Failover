@@ -174,7 +174,7 @@ SOFT_PAUSE = float(os.environ.get("SOFT_PAUSE_SECONDS", "30"))  # pause for 5xx/
 UPTIME_LOG = os.environ.get("UPTIME_LOG", os.path.join(os.path.dirname(CONFIG) if "CONFIG" in globals() else "/config", "uptime.log"))
 UPTIME_EVERY = float(os.environ.get("UPTIME_SECONDS", "300"))
 UPTIME_MAX_BYTES = 1_000_000
-VERSION = "1.6"
+VERSION = "1.6.0.1"
 UPTIME_STATUS = os.environ.get("UPTIME_STATUS", os.path.join(os.path.dirname(UPTIME_LOG), "uptime.status.json"))
 DEAD_AFTER = int(os.environ.get("DEAD_AFTER", "5"))  # consecutive DNS/connect/5xx failures before a host is parked
 PARK_PROBE_EVERY = float(os.environ.get("PARK_PROBE_SECONDS", "600"))  # a parked host is probed this often
@@ -183,6 +183,16 @@ DNS_TTL = float(os.environ.get("DNS_TTL", "300"))
 BAN_HOOK_GAP = float(os.environ.get("BAN_HOOK_GAP_SECONDS", "60"))  # at most one AutoSwitch call per account per gap
 BAN_HOOK_MIN_GAP = float(os.environ.get("BAN_HOOK_MIN_GAP_SECONDS", "5"))  # the gap once the exit has changed
 BAN_HOOK_RECENT = 30.0  # AutoSwitch won't move again this soon after a move (its RECENT_MOVE_SECONDS)
+# HTTP 52x notice. A 520 can be a refused exit or a provider outage, and one mirror or one blip
+# proves neither, so AutoSwitch is told only after OUTAGE_SWEEPS logins, OUTAGE_SWEEP_GAP apart,
+# of EVERY mirror (parked ones too) all fail. It cannot tell an outage from a block: AutoSwitch
+# keeps those blocks short and its moves bounded.
+OUTAGE_STATUSES = frozenset(range(520, 525))
+OUTAGE_SWEEPS = int(os.environ.get("OUTAGE_SWEEPS", "3"))
+OUTAGE_SWEEP_GAP = float(os.environ.get("OUTAGE_SWEEP_GAP_SECONDS", "90"))
+OUTAGE_NOTICE_GAP = float(os.environ.get("OUTAGE_NOTICE_GAP_SECONDS", "900"))  # between notices
+OUTAGE_RETRY_GAP = 300.0  # after a sweep that did not confirm
+OUTAGE_SETTLE = 300.0  # a provider may hold a slot this long after an exit change
 FEED_403_SECONDS = float(os.environ.get("FEED_403_SECONDS", "300"))
 FEED_403_LIMIT = int(os.environ.get("FEED_403_LIMIT", "3"))
 FOLLOW_REDIRECTS = os.environ.get("FOLLOW_REDIRECTS", "1") not in ("0", "false", "no")
@@ -448,6 +458,93 @@ def ban_hook(account, reason):
     threading.Thread(target=run, daemon=True, name="ban-hook").start()
 
 
+def exit_down(statuses):
+    """True when no mirror serves the login: at least one 52x and nothing but 52x or 403
+    (mirrors that refuse every VPN) from the rest. 0 = no connection: not usable, not counted."""
+    answered = [s for s in statuses if s]
+    return (any(s in OUTAGE_STATUSES for s in answered)
+            and all(s in OUTAGE_STATUSES or s == 403 for s in answered))
+
+
+def login_status(url, creds, egress=None):
+    """HTTP status of a login on one mirror, 0 = no connection, None = egress proxy down."""
+    u = urlsplit(url)
+    query = urlencode({"username": creds[0], "password": creds[1]})
+    try:
+        conn = open_conn(u, 10, egress=egress)
+        try:
+            conn.request("GET", f"{u.path.rstrip('/')}/player_api.php?{query}",
+                         headers={"User-Agent": SORT_UA})
+            resp = conn.getresponse()
+            resp.read(4096)
+            return resp.status
+        finally:
+            conn.close()
+    except EgressDown:
+        return None
+    except Exception:
+        return 0
+
+
+def outage_confirmed(account, started, wait=time.sleep):
+    """Sweeps every mirror, parked or not. False as soon as one serves, the exit changes or
+    a real request succeeds."""
+    for sweep in range(OUTAGE_SWEEPS):
+        if sweep:
+            wait(OUTAGE_SWEEP_GAP)
+        if account.last_ok >= started or _BAN_MOVED.get(account.name, 0) >= started:
+            return False
+        urls, creds = list(account.urls), account.creds
+        jobs = [(url, _PROBE_POOL.submit(login_status, url, creds, account.egress)) for url in urls]
+        statuses = []
+        for url, job in jobs:
+            status = job.result()
+            if status is None:
+                return False  # the egress proxy is down: no verdict on any mirror
+            if status and status < 500 and status != 403:
+                HOSTS.ok(url)
+            statuses.append(status)
+        if not exit_down(statuses):
+            return False
+    return account.last_ok < started and _BAN_MOVED.get(account.name, 0) < started
+
+
+def send_outage_notice(account):
+    body = json.dumps({"port": account.port, "account": account.name, "kind": "http52x",
+                       "background": True, "title": "HTTP 52x on every server", "budget": 10}).encode()
+    req = urllib.request.Request(EXIT_HOOK_URL, data=body, headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=12) as r:
+            ans = json.loads(r.read())
+    except Exception as e:
+        log.warning("[%s] AutoSwitch 52x notice failed (%s)", account.name, type(e).__name__)
+        return
+    log.warning("[%s] AutoSwitch 52x notice: %s", account.name, ans.get("detail", ""))
+
+
+def outage_watch(account):
+    """A request ended in 52x: confirm in the background, then tell AutoSwitch."""
+    now = time.time()
+    with account.lock:
+        if (not EXIT_HOOK_URL or not account.creds or account.watching or now < account.watch_after
+                or now - _BAN_MOVED.get(account.name, 0) < OUTAGE_SETTLE):
+            return
+        account.watching = True
+
+    def run():
+        gap = OUTAGE_RETRY_GAP
+        try:
+            if outage_confirmed(account, now):
+                log.warning("[%s] every mirror answered 52x in %d checks", account.name, OUTAGE_SWEEPS)
+                gap = OUTAGE_NOTICE_GAP
+                send_outage_notice(account)
+        finally:
+            with account.lock:
+                account.watching, account.watch_after = False, time.time() + gap
+
+    threading.Thread(target=run, daemon=True, name="outage-watch").start()
+
+
 class Account:
     """Upstream URLs for one M3U account; health is tracked per URL."""
 
@@ -475,6 +572,8 @@ class Account:
         self.limit_answer = None  # (status, reason)
         self.limit_logged = False
         self.set_urls(urls)
+        self.last_ok = 0.0  # last request a mirror answered properly
+        self.watching, self.watch_after = False, 0.0  # 52x confirmation
 
     def hold(self, seconds):
         """Keep new requests waiting while the exit moves; 0 ends the wait."""
@@ -615,6 +714,7 @@ class Account:
 
     def mark_good(self, target):
         with self.lock:
+            self.last_ok = time.time()
             if self.preferred != target:
                 log.info("[%s] now using %s", self.name, label(target))
             if self.backoff:
@@ -985,6 +1085,7 @@ def make_handler(account):
                 errors = []
                 forbidden_hosts = set()
                 api_retries = 0
+                saw_52x = False
                 soft_failed = []  # URLs that said 404/511 for this title; rested only if another URL plays it
                 served = False  # a URL handed out a video server for this title: the exit is not refused
                 retry = False
@@ -1055,6 +1156,7 @@ def make_handler(account):
 
                     if resp.status in FAILOVER_STATUSES:
                         account.mark_bad(base, f"HTTP {resp.status}")
+                        saw_52x = saw_52x or resp.status in OUTAGE_STATUSES
                         if resp.status == 403:
                             forbidden_hosts.add(u.hostname)
                             if len(forbidden_hosts) >= MAX_403_URLS:
@@ -1069,6 +1171,8 @@ def make_handler(account):
                         log.error("[%s] giving up on %s %s; passing through HTTP %s (%s)",
                                   account.name, self.command, redact(self.path), resp.status,
                                   "; ".join(errors) or "no other targets")
+                        if saw_52x:
+                            outage_watch(account)
                         # Every URL asked refused this one live feed: only a block if other feeds are refused too
                         one_feed = (resp.status == 403 and stream_req and stream_req[0] == "live"
                                     and len(errors) == len(forbidden_hosts) - 1)
