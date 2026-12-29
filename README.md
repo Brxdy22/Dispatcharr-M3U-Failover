@@ -17,6 +17,7 @@ Docker image: [`brxdy22/m3u-failover`](https://hub.docker.com/r/brxdy22/m3u-fail
 - **Tells a refused VPN exit from a missing title.** When every URL answers 404 for a movie or episode, it asks a title that played before for one byte. If that is refused too, [Gluetun AutoSwitch](https://github.com/Brxdy22/Dispatcharr-Gluetun-AutoSwitch-Plugin) 1.7 or later moves the exit, and the same request plays on the new exit.
 - **Sorts URLs every night.** The most reliable and fastest URLs move to the top of `upstreams.conf`. URLs are never removed.
 - **Keeps an uptime log.** Every 5 minutes it writes one line per account (`time account status ms`, status 0 = no connection) to `uptime.log` next to `upstreams.conf`, rotated at about 1 MB. Set `UPTIME_LOG` or `UPTIME_SECONDS` to change the path or interval.
+- **A second tunnel per account (optional).** `egress = http://<ip>:8888` in an account's section sends every connection to that provider through an HTTP proxy, such as a second Gluetun's. There is no direct fallback: if the proxy is down the account answers 502.
 - **Short pause on provider errors.** A 5xx answer from every URL pauses the account for a flat 30 seconds (`SOFT_PAUSE_SECONDS`), then one request probes again. 403 and 429 keep the growing pause.
 - **Edits from Dispatcharr.** With the [Failover Manager](https://github.com/Brxdy22/Dispatcharr-Failover-Manager-Plugin) plugin (1.5 or later; called VOD Failover before 1.6), you can see and change each account's URLs on the plugin page.
 
@@ -33,11 +34,17 @@ See [Dispatcharr Failover Stack](https://github.com/Brxdy22/Dispatcharr-Failover
 3. Start the container: `docker compose up -d m3u-failover`.
 4. In Dispatcharr, set each account's Server URL to `http://127.0.0.1:<port>`, using the port from `upstreams.conf`.
 
-The examples use `brxdy22/m3u-failover:latest`. To update, pull the image and start the container again: `docker compose pull m3u-failover && docker compose up -d m3u-failover`. Each [release](https://github.com/Brxdy22/Dispatcharr-M3U-Failover/releases) also has a version tag, for example `brxdy22/m3u-failover:1.5.1`, if you prefer to pin one.
+The examples use `brxdy22/m3u-failover:latest`. To update, pull the image and start the container again: `docker compose pull m3u-failover && docker compose up -d m3u-failover`. Each [release](https://github.com/Brxdy22/Dispatcharr-M3U-Failover/releases) also has a version tag, for example `brxdy22/m3u-failover:1.6`, if you prefer to pin one.
 
 To run it without the image, mount `failover.py` into `python:3.12-alpine` at `/app/failover.py` and use `command: ["python", "-u", "/app/failover.py"]`.
 
 Usernames and passwords stay in Dispatcharr. The proxy holds them in memory for the nightly sort, and never logs or saves them.
+
+## Second tunnel
+
+To give one account its own VPN exit, run a second Gluetun with `HTTPPROXY=on`, add `egress = http://<ip>:8888` to that account's section and set the proxy login as `EGRESS_USER` and `EGRESS_PASSWORD` on this container (not in `upstreams.conf`). Use a fixed IP for the proxy. Redirects and nightly sort follow the same route. A redirect the proxy cannot follow itself (HLS playlists) is handed to the client, which fetches it over its own route and is logged.
+
+A recreate is needed after adding or removing the variables. A version before 1.6 rejects a file with an `egress` line, so remove it before rolling back.
 
 ## Check it
 
@@ -67,6 +74,7 @@ Set these as environment variables. The full list is at the top of `failover.py`
 | `API_RETRIES` | `2` | Most extra URLs tried for one API call |
 | `API_RETRY_DELAY` | `2` | Seconds to wait before that retry |
 | `SORT_AT` | `03:00` | Time of the nightly sort, or `off` |
+| `EGRESS_USER`, `EGRESS_PASSWORD` | empty | Login of the `egress` proxy |
 | `BIND` | `127.0.0.1` | Address the proxy listens on |
 | `EXIT_HOOK_URL` | `http://127.0.0.1:9733/vod-blocked` | Where to ask Gluetun AutoSwitch to move a refused exit, or `off` |
 | `REQUEST_DEADLINE_SECONDS` | `9` | Most time a VOD request may take, including an exit move. Keep it below Dispatcharr's 10 s read timeout |

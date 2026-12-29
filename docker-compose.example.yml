@@ -13,6 +13,8 @@ services:
       - CONNECT_TIMEOUT=4        # seconds to connect before trying the next URL
       - HEADER_TIMEOUT=15        # seconds to wait for headers before trying the next URL
       - SORT_AT=03:00            # "off" disables the nightly sort
+    # env_file:
+    #   - ./egress.env           # EGRESS_USER / EGRESS_PASSWORD, only with "egress" in upstreams.conf
     volumes:
       - ./config:/config         # holds upstreams.conf; writable, the nightly sort rewrites it
     security_opt:

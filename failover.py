@@ -104,10 +104,15 @@ uptime.status.json and /__status "uptime". Hosts failing DEAD_AFTER (5) times in
   awk '$4!=200 && $4!=401 && $4!=403' uptime.log   (5xx/0 lines; read consecutive times)
 5xx pauses are flat SOFT_PAUSE_SECONDS (30); 403/429 and unreachable keep the doubling breaker.
 
+Egress (1.6): `egress = http://<ip>:8888` in a section sends every connection to that provider
+through a second tunnel's HTTP proxy (login: EGRESS_USER / EGRESS_PASSWORD). No direct fallback:
+a dead proxy answers 502. See the egress block above resolve().
+
 Status: GET http://127.0.0.1:<port>/__status  (JSON, no credentials), including
 the streams playing right now and which URL/IP each one uses. Readable table:
     docker exec m3u-failover python /app/failover.py --status
 """
+import base64
 import concurrent.futures
 import http.client
 import http.server
@@ -169,7 +174,7 @@ SOFT_PAUSE = float(os.environ.get("SOFT_PAUSE_SECONDS", "30"))  # pause for 5xx/
 UPTIME_LOG = os.environ.get("UPTIME_LOG", os.path.join(os.path.dirname(CONFIG) if "CONFIG" in globals() else "/config", "uptime.log"))
 UPTIME_EVERY = float(os.environ.get("UPTIME_SECONDS", "300"))
 UPTIME_MAX_BYTES = 1_000_000
-VERSION = "1.5.1"
+VERSION = "1.6"
 UPTIME_STATUS = os.environ.get("UPTIME_STATUS", os.path.join(os.path.dirname(UPTIME_LOG), "uptime.status.json"))
 DEAD_AFTER = int(os.environ.get("DEAD_AFTER", "5"))  # consecutive DNS/connect/5xx failures before a host is parked
 PARK_PROBE_EVERY = float(os.environ.get("PARK_PROBE_SECONDS", "600"))  # a parked host is probed this often
@@ -260,6 +265,74 @@ def _lookup(host, port):
     return list(dict.fromkeys(v4 + v6))
 
 
+# ---------------------------------------------------------------- egress (1.6)
+# DESIGN (second-tunnel plan): a section may say `egress = http://<ip>:8888`, the HTTP proxy
+# of a second Gluetun. EVERY connection to that account's provider must go through
+# open_conn() with acct.egress: proxy loop, _ask (canary, vod_check), _follow, nightly sort,
+# uptime probe. A proxy that is down is an error. NEVER add a direct fallback: it would put the
+# account back on the main tunnel's exit. Local calls (__status, 9733 hook) stay direct.
+# The proxy resolves the provider's name itself, so egress accounts are not IP pinned.
+# Login comes from EGRESS_USER / EGRESS_PASSWORD (or user:pass@ in the URL), never from the
+# config file, which is rewritten by the nightly sort and shown in logs.
+class EgressDown(OSError):
+    """The egress proxy itself cannot be used (down or login refused): not the provider's fault."""
+
+
+def parse_egress(value):
+    u = urlsplit(value)
+    if u.scheme != "http" or not u.hostname or not u.port:
+        raise ValueError("egress must be http://host:port")
+    return value
+
+
+def egress_label(egress):
+    u = urlsplit(egress) if egress else None
+    return f"{u.hostname}:{u.port}" if u else None
+
+
+def open_conn(u, timeout, context=None, egress=None, ip=None):
+    """A not yet connected HTTP(S)Connection to the URL parts `u`."""
+    https = u.scheme == "https"
+    cls = http.client.HTTPSConnection if https else http.client.HTTPConnection
+    kwargs = {"context": context} if https and context else {}
+    if not egress:
+        conn = cls(u.hostname, u.port, timeout=timeout, **kwargs)
+        if ip:  # pin the edge IP; Host header and TLS SNI still use the hostname
+            conn._create_connection = lambda addr, timeout, src, ip=ip: \
+                socket.create_connection((ip, addr[1]), timeout, src)
+        return conn
+    proxy = urlsplit(egress)
+    conn = cls(proxy.hostname, proxy.port, timeout=timeout, **kwargs)
+    user = proxy.username or os.environ.get("EGRESS_USER", "")
+    password = proxy.password or os.environ.get("EGRESS_PASSWORD", "")
+    auth = {}
+    if user:
+        auth["Proxy-Authorization"] = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    conn.set_tunnel(u.hostname, u.port or (443 if https else 80), headers=auth)
+
+    def to_proxy(addr, timeout, src):
+        try:
+            return socket.create_connection(addr, timeout, src)
+        except OSError as e:
+            raise EgressDown(f"egress proxy {egress_label(egress)} unreachable ({type(e).__name__})") from None
+
+    conn._create_connection = to_proxy
+    connect = conn.connect
+
+    def checked_connect():
+        try:
+            connect()
+        except EgressDown:
+            raise
+        except OSError as e:
+            if "Tunnel connection failed: 407" in str(e):
+                raise EgressDown(f"egress proxy {egress_label(egress)} refused our login") from None
+            raise
+
+    conn.connect = checked_connect
+    return conn
+
+
 def resolve(url):
     """IPs for a URL's host, IPv4 first. Cached DNS_TTL s; a slow or failed lookup (DNS_TIMEOUT)
     falls back to the stale answer, else [None] and connect raises the error."""
@@ -309,6 +382,12 @@ class HostHealth:
             was = self.parked.pop(url, None)
         if was:
             log.warning("host unparked: %s answers again", host_of(url))
+
+    def reset(self, urls):
+        with self.lock:
+            for url in urls:
+                self.fails.pop(url, None)
+                self.parked.pop(url, None)
 
     def is_parked(self, url):
         with self.lock:
@@ -372,7 +451,8 @@ def ban_hook(account, reason):
 class Account:
     """Upstream URLs for one M3U account; health is tracked per URL."""
 
-    def __init__(self, name, port, urls):
+    def __init__(self, name, port, urls, egress=None):
+        self.egress = egress  # proxy URL of this account's own tunnel, or None
         self.name = name
         self.port = port
         self.lock = threading.Lock()
@@ -513,12 +593,20 @@ class Account:
                              key=lambda u: self.bad_until[u])
         out = []
         for url in (healthy + cooling)[:MAX_ATTEMPTS]:  # cooling URLs are still a last resort
-            ips = resolve(url)
+            ips = [None] if self.egress else resolve(url)  # the proxy does the DNS
             if preferred and preferred[0] == url and preferred[1] in ips:
                 ips.remove(preferred[1])
                 ips.insert(0, preferred[1])
             out.append((url, ips[:IPS_PER_URL]))
         return out
+
+    def new_exit(self):
+        """The exit changed: parks, cooldowns and the pause were earned by the old IP.
+        Keeping them leaves only hosts that refuse every VPN (403), so every exit looks blocked."""
+        HOSTS.reset(self.urls)
+        with self.lock:
+            self.bad_until.clear()
+            self.paused_until, self.backoff = 0.0, 0.0
 
     def mark_bad(self, url, reason):
         with self.lock:
@@ -593,6 +681,7 @@ class Account:
                 "active_streams": active_for(self.name),
                 "last_sort": self.last_sort,
                 "version": VERSION,
+                "egress": egress_label(self.egress),
                 "parked": [host_of(u) for u in self.urls if HOSTS.is_parked(u)],
                 "uptime": UPTIME_STATE.get(self.name),
                 "login_known": self.creds is not None,
@@ -682,8 +771,9 @@ def label(target):
     return f"{host_of(url)} ({ip})" if ip and ip != urlsplit(url).hostname else host_of(url)
 
 
-def load_config(path):
-    """Parse upstreams.conf -> {name: (port, [urls])}."""
+def load_config(path, egress=None):
+    """Parse upstreams.conf -> {name: (port, [urls])}. `egress` (a dict) is filled with
+    {name: proxy URL} for sections that have one; a bad value rejects the whole file."""
     accounts, name, port, urls = {}, None, None, []
 
     def flush():
@@ -703,6 +793,12 @@ def load_config(path):
                 name, port, urls = line[1:-1].strip(), None, []
             elif line.lower().startswith("port"):
                 port = int(line.split("=", 1)[1])
+            elif line.lower().startswith("egress"):
+                if name is None:
+                    raise ValueError(f"line {lineno}: egress before any [account] section")
+                value = parse_egress(line.split("=", 1)[1].strip() if "=" in line else "")
+                if egress is not None:
+                    egress[name] = value
             elif line.startswith(("http://", "https://")):
                 if name is None:
                     raise ValueError(f"line {lineno}: URL before any [account] section")
@@ -834,6 +930,7 @@ def make_handler(account):
                 except ValueError:
                     hold = 0.0
                 account.hold(hold)
+                account.new_exit()
                 exit_changed(account.name)
                 dropped = drop_streams(account.name)
                 if dropped:
@@ -896,14 +993,12 @@ def make_handler(account):
                     last = n == len(targets)
                     base, ips = target
                     u = urlsplit(base)
-                    conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-                    kwargs = {"context": ssl_ctx} if u.scheme == "https" else {}
                     resp, conn_errors = None, []
+                    egress = account.egress
+                    if egress:
+                        ips = [None]  # also covers a list made just before egress was switched on
                     for ip in ips:  # another edge IP only when the connection itself fails
-                        conn = conn_cls(u.hostname, u.port, timeout=limit(CONNECT_TIMEOUT), **kwargs)
-                        if ip:  # pin the edge IP; Host header and TLS SNI still use the hostname
-                            conn._create_connection = lambda addr, timeout, src, ip=ip: \
-                                socket.create_connection((ip, addr[1]), timeout, src)
+                        conn = open_conn(u, limit(CONNECT_TIMEOUT), ssl_ctx, egress, ip)
                         try:
                             asked = time.monotonic()
                             conn.connect()
@@ -914,6 +1009,11 @@ def make_handler(account):
                             resp = conn.getresponse()
                             self.timing = [f"{u.hostname} {time.monotonic() - asked:.1f}s"]
                             break
+                        except EgressDown as e:  # no URL can be reached: rest none, never go direct
+                            conn.close()
+                            log.error("[%s] %s; refusing %s %s", account.name, e, self.command, redact(self.path))
+                            self.close_connection = True
+                            return self._send_simple(502, json.dumps({"error": "egress proxy unavailable"}))
                         except (OSError, http.client.HTTPException, ssl.SSLError) as e:
                             conn.close()
                             conn_errors.append(f"{label((base, ip))}: {type(e).__name__}: {e}")
@@ -933,7 +1033,9 @@ def make_handler(account):
 
                     via = label(target)
                     if FOLLOW_REDIRECTS and resp.status in REDIRECT_STATUSES and self.command in ("GET", "HEAD") \
-                            and stream_of(self.path):
+                            and (stream_of(self.path) or account.egress):
+                        # egress accounts follow API redirects too: a client following one would
+                        # reach the provider from the main tunnel's exit
                         origin = f"{u.scheme}://{u.netloc}{u.path.rstrip('/')}{self.path}"
                         try:
                             conn, sock, resp, hops = self._follow(conn, sock, resp, origin, headers)
@@ -971,7 +1073,8 @@ def make_handler(account):
                         one_feed = (resp.status == 403 and stream_req and stream_req[0] == "live"
                                     and len(errors) == len(forbidden_hosts) - 1)
                         if not one_feed or account.refuse_feed(self.path, stream_req[1], resp.reason):
-                            if resp.status == 403 and ip and _kind([ip]) == "Cloudflare":
+                            edge = [ip] if ip else [x for x in resolve(base) if x] if account.egress else []
+                            if resp.status == 403 and edge and _kind(edge) == "Cloudflare":
                                 ban_hook(account, host_of(base))
                             account.trip(f"HTTP {resp.status} from {label(target)}"
                                          + (f" after {len(errors)} other failure(s)" if errors else ""),
@@ -1065,6 +1168,8 @@ def make_handler(account):
             """{checked, refused, asked}: are the remembered titles refused on every URL?"""
             if active_for(account.name):
                 return {"checked": False, "detail": "streaming now"}
+            if forget:  # sent after an exit change
+                account.new_exit()
             canaries = account.canary_paths()
             if not canaries:
                 return {"checked": False, "detail": "no title has played yet" if account.creds
@@ -1095,12 +1200,7 @@ def make_handler(account):
             base, ips = targets[0]
             u = urlsplit(base)
             timeout = max(0.5, min(CANARY_TIMEOUT, deadline - time.monotonic()))
-            conn_cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-            kwargs = {"context": ssl_ctx} if u.scheme == "https" else {}
-            conn = conn_cls(u.hostname, u.port, timeout=timeout, **kwargs)
-            ip = ips[0] if ips else None
-            if ip:
-                conn._create_connection = lambda addr, t, src, ip=ip: socket.create_connection((ip, addr[1]), t, src)
+            conn = open_conn(u, timeout, ssl_ctx, account.egress, ips[0] if ips else None)
             try:
                 conn.request("GET", u.path.rstrip("/") + path, headers={**headers, "Host": u.netloc})
                 resp = conn.getresponse()
@@ -1170,9 +1270,7 @@ def make_handler(account):
                 method = "GET" if resp.status == 303 and self.command != "HEAD" else self.command
                 resp.close()
                 conn.close()
-                conn_cls = http.client.HTTPSConnection if nu.scheme == "https" else http.client.HTTPConnection
-                kwargs = {"context": ssl_ctx} if nu.scheme == "https" else {}
-                conn = conn_cls(nu.hostname, nu.port, timeout=CONNECT_TIMEOUT, **kwargs)
+                conn = open_conn(nu, CONNECT_TIMEOUT, ssl_ctx, account.egress)
                 try:
                     asked = time.monotonic()
                     conn.connect()
@@ -1196,6 +1294,11 @@ def make_handler(account):
             stream = stream_of(self.path) if self.command == "GET" else None
             entry_id, outcome = None, "finished"
             timing = f" [{', '.join(self.timing)}]"
+            if account.egress and 300 <= resp.status < 400:
+                # Known gap (plan "HLS: fix only if seen"): the client fetches this itself, via the
+                # main tunnel. If this shows in the logs, follow and rewrite playlists here.
+                log.warning("[%s] redirect handed to the client; it will not use the egress proxy (%s)",
+                            account.name, via)
             if stream and 300 <= resp.status < 400:
                 # Provider hands playback to another host; bytes won't pass through this proxy.
                 loc = urlsplit(resp.getheader("Location") or "")
@@ -1285,13 +1388,15 @@ def watch_config(accounts):
         try:
             mtime = os.stat(CONFIG).st_mtime
             if last is not None and mtime != last:
-                cfg = load_config(CONFIG)
+                eg = {}
+                cfg = load_config(CONFIG, eg)
                 for name, (port, urls) in cfg.items():
                     acct = accounts.get(name)
                     if acct is None or acct.port != port:
                         log.warning("[%s] new account or port change in config; restart the container to apply",
                                     name)
                         continue
+                    acct.egress = eg.get(name)
                     acct.set_urls(urls)
             last = mtime
         except Exception as e:
@@ -1318,16 +1423,19 @@ def _kind(ips):
     return "direct" if ips else "?"
 
 
-def _bench_once(url, creds):
+def _bench_once(url, creds, egress=None):
     u = urlsplit(url)
     from urllib.parse import urlencode
     query = "/player_api.php?" + urlencode({"username": creds[0], "password": creds[1]})
     t0 = time.perf_counter()
     try:
-        ip = socket.getaddrinfo(u.hostname, u.port or 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
-        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        conn = cls(u.hostname, u.port, timeout=10)
-        conn._create_connection = lambda addr, timeout, src, ip=ip: socket.create_connection((ip, addr[1]), timeout, src)
+        try:
+            ip = socket.getaddrinfo(u.hostname, u.port or 80, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+        except OSError:
+            if not egress:
+                raise
+            ip = None
+        conn = open_conn(u, 10, egress=egress, ip=ip)  # ip here is only a label when egress
         conn.request("GET", u.path.rstrip("/") + query, headers={"Host": u.netloc, "User-Agent": SORT_UA})
         resp = conn.getresponse()
         body = resp.read()
@@ -1531,7 +1639,7 @@ def sort_all(reason):
         for _ in range(SORT_ROUNDS):
             random.shuffle(jobs)
             for acct, url in jobs:
-                results[(acct.name, url)].append(_bench_once(url, acct.creds))
+                results[(acct.name, url)].append(_bench_once(url, acct.creds, acct.egress))
                 time.sleep(SORT_GAP)
         ranked_by_section = {}
         for acct in ACCOUNTS.values():
@@ -1582,18 +1690,20 @@ def sort_scheduler():
         time.sleep(61)
 
 
-def uptime_probe(url):
-    """Bare GET of player_api.php (no credentials). Returns (http status or 0, ms). 5xx counts as down."""
+def uptime_probe(url, egress=None):
+    """Bare GET of player_api.php (no credentials). Returns (http status or 0, ms). 5xx counts as down.
+    Status None: the egress proxy is down, which says nothing about the mirror."""
     u = urlsplit(url)
     t0 = time.perf_counter()
     try:
-        cls = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
-        conn = cls(u.hostname, u.port, timeout=10)
+        conn = open_conn(u, 10, egress=egress)
         conn.request("GET", u.path.rstrip("/") + "/player_api.php", headers={"User-Agent": SORT_UA})
         resp = conn.getresponse()
         resp.read(4096)
         conn.close()
         return resp.status, int((time.perf_counter() - t0) * 1000)
+    except EgressDown:
+        return None, 0
     except Exception:
         return 0, int((time.perf_counter() - t0) * 1000)
 
@@ -1616,14 +1726,18 @@ def uptime_round():
             if HOSTS.is_parked(url) and now - _PROBE_AT.get(url, 0) < PARK_PROBE_EVERY:
                 continue
             _PROBE_AT[url] = now
-            jobs.append((name, url, _PROBE_POOL.submit(uptime_probe, url)))
+            jobs.append((name, url, _PROBE_POOL.submit(uptime_probe, url, acct.egress)))
     lines, results = [], {}
     for name, url, fut in jobs:
         st, ms = fut.result()
+        if st is None:
+            continue
         lines.append(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {name} {st} {ms} {host_of(url)}\n")
-        if is_down(st):
-            HOSTS.fail(url, f"probe {st or 'no connection'}")
-        else:
+        # The probe sends no login, and some mirrors answer 520 to that while serving real
+        # requests fine. So only "no connection" counts towards parking; 5xx proves nothing.
+        if st == 0:
+            HOSTS.fail(url, "probe no connection")
+        elif not is_down(st):
             HOSTS.ok(url)
         results[(name, url)] = (st, ms)
     summary = {}
@@ -1719,19 +1833,21 @@ def main():
         return print_status()
     if "--sort-now" in sys.argv:
         return trigger_sort()
-    cfg = load_config(CONFIG)
+    eg = {}
+    cfg = load_config(CONFIG, eg)
     if not cfg:
         log.error("no accounts in %s", CONFIG)
         sys.exit(1)
     CANARY_DATA.update(load_canaries())
     accounts = {}
     for name, (port, urls) in cfg.items():
-        acct = Account(name, port, urls)
+        acct = Account(name, port, urls, eg.get(name))
         accounts[name] = acct
         ACCOUNTS[name] = acct
         srv = Server((BIND, port), make_handler(acct))
         threading.Thread(target=srv.serve_forever, daemon=True, name=f"srv-{name}").start()
-        log.info("[%s] listening on %s:%d", name, BIND, port)
+        log.info("[%s] listening on %s:%d%s", name, BIND, port,
+                 f" (egress {egress_label(acct.egress)})" if acct.egress else "")
     threading.Thread(target=sort_scheduler, daemon=True, name="sort-scheduler").start()
     threading.Thread(target=uptime_logger, daemon=True, name="uptime").start()
     watch_config(accounts)

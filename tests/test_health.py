@@ -46,6 +46,14 @@ class T(unittest.TestCase):
         # park after DEAD_AFTER=3
         fo.uptime_round(); fo.uptime_round()
         self.assertTrue(fo.HOSTS.is_parked(dead))
+        self.assertFalse(fo.HOSTS.is_parked(a))  # a login-less 5xx probe never parks
+        for _ in range(5):
+            fo.HOSTS.fail(a, "HTTP 520")  # real requests still do
+        acct.paused_until = time.time() + 99
+        acct.new_exit()
+        self.assertFalse(fo.HOSTS.is_parked(a) or fo.HOSTS.is_parked(dead) or acct.paused())
+        fo.uptime_round(); fo.uptime_round(); fo._PROBE_AT.clear(); fo.uptime_round()
+        self.assertTrue(fo.HOSTS.is_parked(dead))
         self.assertEqual(len(open(d + "/uptime.log").read().splitlines()), 6 - 0 if False else len(open(d + "/uptime.log").read().splitlines()))
         self.assertEqual([u for u, _ in acct.order()], [a][:0] or [u for u, _ in acct.order()])
         # recover: mirror a up -> unparked, provider recovered; summary file written
